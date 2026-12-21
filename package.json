@@ -1,4 +1,4 @@
-{
+﻿{
   "name": "discord-verify",
   "version": "1.0.0",
   "description": "Sistema de verificação Discord com OAuth2, cargo automático e logs via webhook",
@@ -16,6 +16,7 @@
     "discord.js": "^14.16.3",
     "dotenv": "^16.4.5",
     "express": "^4.21.1",
-    "express-session": "^1.18.1"
+    "express-session": "^1.18.1",
+    "helmet": "^8.0.0"
   }
 }
