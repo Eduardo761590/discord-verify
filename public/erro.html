@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Erro na verificação</title>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap" rel="stylesheet">
+  <style>
+    *{box-sizing:border-box} body{margin:0;min-height:100vh;font-family:Inter,system-ui,sans-serif;color:#f2f4fb;background:radial-gradient(900px 500px at 50% -10%,rgba(242,87,87,.16),transparent 60%),linear-gradient(180deg,#0b0d12,#090b10);display:flex;align-items:center;justify-content:center;padding:24px}
+    .card{width:100%;max-width:480px;background:rgba(22,26,38,.92);border:1px solid rgba(242,87,87,.28);border-radius:24px;padding:40px 32px;text-align:center;box-shadow:0 20px 60px rgba(0,0,0,.45)}
+    .icon{width:84px;height:84px;margin:0 auto 20px;border-radius:50%;background:rgba(242,87,87,.12);border:1px solid rgba(242,87,87,.35);display:flex;align-items:center;justify-content:center;font-size:40px}
+    h1{margin:0 0 10px;font-size:28px}.sub{margin:0;color:#a7b0c3;line-height:1.7}
+    .err{margin-top:18px;padding:14px 16px;border-radius:12px;background:rgba(242,87,87,.08);color:#f7caca;font-size:13px;line-height:1.7;word-break:break-word;text-align:left}
+    .btn{display:inline-flex;margin-top:22px;padding:14px 20px;border-radius:12px;background:#5865f2;color:#fff;font-weight:700;text-decoration:none}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="icon">⚠️</div>
+    <h1>Falha na verificação</h1>
+    <p class="sub">Não foi possível concluir a verificação. Tente novamente.</p>
+    <div id="err" class="err" style="display:none"></div>
+    <a class="btn" href="/">Tentar novamente</a>
+  </main>
+  <script>
+    const msg = new URLSearchParams(location.search).get('msg');
+    if (msg) { const el = document.getElementById('err'); el.style.display='block'; el.textContent = msg; }
+  </script>
+</body>
+</html>
