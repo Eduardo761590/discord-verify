@@ -12,25 +12,6 @@ const { hasVerified, markVerified, countVerified } = require('./storage');
 const app = express();
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
-app.use(
-  helmet({
-    contentSecurityPolicy: {
-      useDefaults: true,
-      directives: {
-        "default-src": ["'self'"],
-        "img-src": ["'self'", 'https://cdn.discordapp.com', 'data:'],
-        "script-src": ["'self'"],
-        "style-src": ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
-        "font-src": ["'self'", 'https://fonts.gstatic.com', 'data:'],
-        "connect-src": ["'self'"],
-        "base-uri": ["'self'"],
-        "form-action": ["'self'"],
-        "frame-ancestors": ["'none'"],
-      },
-    },
-    crossOriginEmbedderPolicy: false,
-  })
-);
 app.use(express.json({ limit: '10kb' }));
 app.use(
   session({
