@@ -1,0 +1,37 @@
+services:
+  - type: web
+    name: discord-verify
+    runtime: docker
+    plan: starter
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 3000
+      - key: DATA_DIR
+        value: /app/data
+      - key: BASE_URL
+        sync: false
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: CLIENT_ID
+        sync: false
+      - key: CLIENT_SECRET
+        sync: false
+      - key: GUILD_ID
+        sync: false
+      - key: VERIFIED_ROLE_ID
+        sync: false
+      - key: VERIFIED_ROLE_NAME
+        value: Verificado
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: VERIFY_WEBHOOK_URL
+        sync: false
+      - key: LOG_WEBHOOK_URL
+        sync: false
+    disk:
+      name: verify-data
+      mountPath: /app/data
+      sizeGB: 1
