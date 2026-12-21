@@ -1,62 +1,38 @@
 ﻿require('dotenv').config();
+
 const path = require('path');
 const crypto = require('crypto');
 const express = require('express');
 const session = require('express-session');
-const {
-  Client,
-  GatewayIntentBits,
-  EmbedBuilder,
-  ActionRowBuilder,
-  ButtonBuilder,
-  ButtonStyle,
-} = require('discord.js');
+const helmet = require('helmet');
+const { Client, GatewayIntentBits, Partials } = require('discord.js');
+
 const config = require('./config');
-const { saveVerifiedUser, getVerifiedUser, findUsersByIp, countVerified, DATA_DIR } = require('./storage');
-
-function getMissingConfig() {
-  const missing = [];
-  if (!config.clientId) missing.push('CLIENT_ID');
-  if (!config.token) missing.push('DISCORD_TOKEN');
-  if (!config.guildId) missing.push('GUILD_ID');
-  if (!config.baseUrl) missing.push('BASE_URL');
-  return missing;
-}
-
-function ensureConfig(res) {
-  const missing = getMissingConfig();
-  if (missing.length === 0) return true;
-  const msg = 'Configura??o incompleta no servidor (.env): ' + missing.join(', ');
-  console.error('[config]', msg);
-  try {
-    if (res && !res.headersSent) {
-      return res.status(500).type('html').send(
-        `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
-        `<title>Configura??o incompleta</title>` +
-        `<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#313338;color:#dbdee1;font-family:gg sans,Noto Sans,Helvetica Neue,Arial,sans-serif}` +
-        `.c{max-width:640px;background:#2b2d31;border:1px solid #3f4147;border-radius:8px;padding:28px}` +
-        `h1{margin:0 0 10px;font-size:22px;color:#f2f3f5}.b{color:#f23f43;font-weight:700}code{background:#1e1f22;padding:2px 6px;border-radius:4px}` +
-        `p{line-height:1.5;margin:10px 0}a{color:#00a8fc}</style></head>` +
-        `<body><div class="c"><h1>Configura??o incompleta</h1>` +
-        `<p class="b">O servidor est? rodando, mas o .env n?o est? completo.</p>` +
-        `<p>Faltando: ${missing.map(m=>'<code>'+m+'</code>').join(' ')}</p>` +
-        `<p>Edite o arquivo <code>.env</code> na pasta do projeto, preencha os campos e reinicie o bot.</p>` +
-        `<p><a href="/healthz">/healthz</a></p></div></body></html>`
-      ), false;
-    }
-  } catch (_) {}
-  return false;
-}
+const { hasVerified, markVerified, countVerified } = require('./storage');
 
 const app = express();
-const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers],
-});
-
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
-app.use(express.json());
-app.use(express.urlencoded({ extended: false }));
+app.use(
+  helmet({
+    contentSecurityPolicy: {
+      useDefaults: true,
+      directives: {
+        "default-src": ["'self'"],
+        "img-src": ["'self'", 'https://cdn.discordapp.com', 'data:'],
+        "script-src": ["'self'"],
+        "style-src": ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+        "font-src": ["'self'", 'https://fonts.gstatic.com', 'data:'],
+        "connect-src": ["'self'"],
+        "base-uri": ["'self'"],
+        "form-action": ["'self'"],
+        "frame-ancestors": ["'none'"],
+      },
+    },
+    crossOriginEmbedderPolicy: false,
+  })
+);
+app.use(express.json({ limit: '10kb' }));
 app.use(
   session({
     name: 'verify.sid',
@@ -101,18 +77,15 @@ function getOAuthUrl(state, codeChallenge) {
   return `https://discord.com/oauth2/authorize?${params.toString()}`;
 }
 
-async function exchangeCode(code, codeVerifier) {
+async function discordTokenExchange(code, codeVerifier) {
   const body = new URLSearchParams({
     client_id: config.clientId,
+    client_secret: config.clientSecret,
     grant_type: 'authorization_code',
     code,
     redirect_uri: config.redirectUri,
     code_verifier: codeVerifier,
   });
-  // CLIENT_SECRET opcional: PKCE funciona sem secret para public clients.
-  if (config.clientSecret) {
-    body.set('client_secret', config.clientSecret);
-  }
 
   const res = await fetch('https://discord.com/api/oauth2/token', {
     method: 'POST',
@@ -120,58 +93,74 @@ async function exchangeCode(code, codeVerifier) {
     body,
   });
 
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(`Token exchange falhou: ${res.status} ${JSON.stringify(data)}`);
+    const msg = data?.error_description || data?.error || `HTTP ${res.status}`;
+    throw new Error(`Token exchange falhou: ${msg}`);
   }
   return data;
 }
 
-async function getDiscordUser(accessToken) {
+async function discordGetUser(accessToken) {
   const res = await fetch('https://discord.com/api/users/@me', {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(`Falha ao obter usuário: ${res.status} ${JSON.stringify(data)}`);
+    throw new Error(`Falha ao buscar /users/@me: HTTP ${res.status}`);
   }
   return data;
 }
 
-async function addUserToGuild(userId, accessToken) {
-  const res = await fetch(`https://discord.com/api/guilds/${config.guildId}/members/${userId}`, {
+async function discordJoinGuild(accessToken, userId) {
+  if (!config.botToken || !config.guildId) {
+    throw new Error('BOT_TOKEN/GUILD_ID ausentes no .env');
+  }
+  const url = `https://discord.com/api/guilds/${config.guildId}/members/${userId}`;
+  const res = await fetch(url, {
     method: 'PUT',
     headers: {
-      Authorization: `Bot ${config.token}`,
+      Authorization: `Bot ${config.botToken}`,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({ access_token: accessToken }),
   });
-
-  if (res.status === 201 || res.status === 204) return { status: res.status };
-  const text = await res.text();
-  throw new Error(`Falha ao adicionar usuário ao servidor: ${res.status} ${text}`);
+  if (res.status === 201 || res.status === 204) return { joined: true, status: res.status };
+  const data = await res.json().catch(() => ({}));
+  const msg = data?.message || `HTTP ${res.status}`;
+  throw new Error(`Falha ao adicionar no servidor: ${msg}`);
 }
+
+const client = new Client({
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers],
+  partials: [Partials.GuildMember],
+});
 
 async function resolveVerifiedRole(guild) {
   if (config.verifiedRoleId) {
     const role = guild.roles.cache.get(config.verifiedRoleId) || await guild.roles.fetch(config.verifiedRoleId).catch(() => null);
     if (role) return role;
+    console.warn(`[role] VERIFIED_ROLE_ID=${config.verifiedRoleId} nÃ£o encontrado no servidor ${guild.id}; tentando por nome.`);
   }
-  const roles = await guild.roles.fetch();
-  const role = roles.find((r) => r.name.toLowerCase() === config.verifiedRoleName.toLowerCase());
+  let role = guild.roles.cache.find((r) => r.name === config.verifiedRoleName);
   if (!role) {
-    throw new Error(`Cargo "${config.verifiedRoleName}" não encontrado. Configure VERIFIED_ROLE_ID no .env.`);
+    role = await guild.roles.create({
+      name: config.verifiedRoleName,
+      color: 0x57f287,
+      reason: 'Cargo de membros verificados (auto-criado)',
+    });
+    console.log(`[role] Cargo criado: ${role.name} (${role.id})`);
   }
   return role;
 }
 
 async function assignVerifiedRole(userId) {
+  if (!config.guildId) throw new Error('GUILD_ID ausente no .env');
   const guild = await client.guilds.fetch(config.guildId);
   const role = await resolveVerifiedRole(guild);
   const member = await guild.members.fetch(userId);
   if (!member.roles.cache.has(role.id)) {
-    await member.roles.add(role, 'Verificação concluída via OAuth2');
+    await member.roles.add(role, 'VerificaÃ§Ã£o concluÃ­da via OAuth2');
   }
   return { guild, role, member };
 }
@@ -179,22 +168,29 @@ async function assignVerifiedRole(userId) {
 
 function cleanIp(raw) {
   if (raw === undefined || raw === null) return '';
-  let v = String(raw).trim();
+  let v = String(Array.isArray(raw) ? raw[0] : raw).trim();
   if (!v) return '';
-  // forwarded: for=...;proto=...
-  if (v.toLowerCase().startsWith('for=')) v = v.slice(4).trim();
-  v = v.replace(/^"|"$/g, '');
+
+  // "for=1.2.3.4:1234" / "for=1.2.3.4"
+  const mFor = v.match(/for=\"?\[?([^\]\";,\s]+)\]?/i);
+  if (mFor && mFor[1]) v = mFor[1];
+
+  v = v.replace(/^\"|\"$/g, '').trim();
+  v = v.replace(/^\[|\]$/g, '');
+  if (!v) return '';
+
   // [::1]:1234
-  const mBracket = v.match(/^\[([^\]]+)\](?::\d+)?$/);
+  const mBracket = v.match(/^\[([^\]]+)\]:(\d+)$/);
   if (mBracket) v = mBracket[1];
-  // ipv4:port
+
+  // 1.2.3.4:1234
   const mIpv4Port = v.match(/^(\d{1,3}(?:\.\d{1,3}){3}):(\d+)$/);
   if (mIpv4Port) v = mIpv4Port[1];
-  // strip zone id fe80::1%eth0
-  v = v.replace(/%.*$/, '');
-  // ::ffff:127.0.0.1
+
+  // ::ffff:1.2.3.4
   const mMapped = v.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
   if (mMapped) v = mMapped[1];
+
   return v.trim();
 }
 
@@ -209,23 +205,23 @@ function getClientIp(req) {
   const headerOrder = [
     'cf-connecting-ip',
     'true-client-ip',
+    'x-vercel-forwarded-for',
     'x-real-ip',
     'x-client-ip',
-    'x-cluster-client-ip',
     'fastly-client-ip',
     'fly-client-ip',
+    'do-connecting-ip',
+    'x-cluster-client-ip',
     'x-forwarded-for',
     'forwarded',
-    'x-appengine-user-ip',
   ];
 
   for (const name of headerOrder) {
     const raw = h(name);
     if (!raw) continue;
-    if (name.toLowerCase() === 'forwarded') {
-      const parts = raw.split(',');
-      for (const part of parts) {
-        const m = part.match(/for="?([^;"\]]+)"?/i);
+    if (name === 'forwarded') {
+      for (const part of raw.split(',')) {
+        const m = part.match(/for=\"?\[?([^\]\";,\s]+)\]?/i);
         if (m && m[1]) candidates.push(m[1]);
       }
       continue;
@@ -234,17 +230,16 @@ function getClientIp(req) {
   }
 
   if (req.ip) candidates.push(req.ip);
-  if (Array.isArray(req.ips)) candidates.push(...req.ips);
   if (req.socket?.remoteAddress) candidates.push(req.socket.remoteAddress);
   if (req.connection?.remoteAddress) candidates.push(req.connection.remoteAddress);
 
   const cleaned = candidates.map(cleanIp).filter(Boolean);
 
-  // 1) primeiro IP p?blico v?lido (real do cliente)
+  // 1) primeiro IP pÃºblico vÃ¡lido (real do cliente)
   const publicIp = cleaned.find((ip) => !isPrivateIp(ip));
   if (publicIp) return publicIp;
 
-  // 2) sem p?blico: devolve o primeiro para diagn?stico
+  // 2) sem pÃºblico: devolve o primeiro para diagnÃ³stico
   const any = cleaned.find(Boolean);
   return any || LOCAL_FALLBACK_IP;
 }
@@ -252,22 +247,18 @@ function getClientIp(req) {
 function countryCodeToEmoji(code) {
   const cc = String(code || '').trim().toUpperCase();
   if (!/^[A-Z]{2}$/.test(cc)) return '';
-  const A = 0x1F1E6;
-  return String.fromCodePoint(A + (cc.charCodeAt(0) - 65), A + (cc.charCodeAt(1) - 65));
+  const base = 0x1f1e6 - 65;
+  return String.fromCodePoint(cc.charCodeAt(0) + base, cc.charCodeAt(1) + base);
 }
 
 function isPrivateIp(ip) {
-  const v = cleanIp(ip);
+  const v = cleanIp(ip).toLowerCase();
   if (!v) return true;
-  if (v === '::1' || v === '0.0.0.0' || v === '::' || v === 'localhost') return true;
 
-  const m = v.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (m) {
-    const a = Number(m[1]);
-    const b = Number(m[2]);
-    const c = Number(m[3]);
-    const d = Number(m[4]);
-    if ([a, b, c, d].some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
+  if (v.includes('.')) {
+    const parts = v.split('.').map((n) => Number(n));
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+    const [a, b] = parts;
     if (a === 10) return true;
     if (a === 127) return true;
     if (a === 192 && b === 168) return true;
@@ -278,11 +269,10 @@ function isPrivateIp(ip) {
     return false;
   }
 
-  const lower = v.toLowerCase();
-  if (lower === '::1' || lower === '::') return true;
-  if (lower.startsWith('fc') || lower.startsWith('fd')) return true;
-  if (lower.startsWith('fe80:')) return true;
-  if (lower.startsWith('::ffff:127.')) return true;
+  if (v === '::1' || v === '::') return true;
+  if (v.startsWith('fc') || v.startsWith('fd')) return true; // fc00::/7
+  if (v.startsWith('fe80:')) return true; // fe80::/10
+  if (v.startsWith('::ffff:127.')) return true;
   return false;
 }
 
@@ -291,35 +281,18 @@ function isLocalIp(ip) {
 }
 
 function maskEmail(email) {
-  if (!email) return 'N?o informado';
+  if (!email) return 'NÃ£o informado';
   const [user, domain] = String(email).split('@');
-  if (!domain) return 'N?o informado';
-  const u = String(user || '');
-  const maskedUser = u.length <= 2 ? (u[0] || '*') + '*' : u[0] + '*'.repeat(Math.min(u.length - 2, 5)) + u.slice(-1);
-  const dParts = String(domain).split('.');
-  const dName = dParts[0] || '';
-  const dRest = dParts.slice(1).join('.');
-  const maskedDomain = (dName.length <= 1 ? (dName[0] || '*') + '*' : dName[0] + '*'.repeat(Math.min(dName.length - 1, 4))) + (dRest ? '.' + dRest : '');
-  return `${maskedUser}@${maskedDomain}`;
+  if (!domain) return '***';
+  if (user.length <= 2) return `${user[0] || '*'}***@${domain}`;
+  return `${user.slice(0, 2)}***@${domain}`;
 }
-
-function formatDateTimeBR(date) {
-  const d = date instanceof Date ? date : new Date(date);
-  if (Number.isNaN(d.getTime())) return 'Desconhecido';
-  try {
-    return d.toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  } catch (_) {
-    return d.toISOString();
-  }
-}
-
 
 function snowflakeToDate(id) {
   try {
-    const n = BigInt(String(id));
-    const ms = Number((n >> 22n) + 1420070400000n);
+    const ms = Number((BigInt(id) >> 22n) + 1420070400000n);
     const d = new Date(ms);
-    if (Number.isNaN(d.getTime())) return null;
+    if (isNaN(d.getTime())) return null;
     return d;
   } catch (_) {
     return null;
@@ -327,11 +300,8 @@ function snowflakeToDate(id) {
 }
 
 function formatDateBR(date) {
-  return formatDateLongBR(date);
-}
-function formatDateLongBR(date) {
   const d = date instanceof Date ? date : new Date(date);
-  if (Number.isNaN(d.getTime())) return 'Desconhecido';
+  if (isNaN(d.getTime())) return 'Desconhecido';
   try {
     return d.toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo', day: '2-digit', month: 'long', year: 'numeric' });
   } catch (_) {
@@ -341,463 +311,394 @@ function formatDateLongBR(date) {
 
 function formatRelativeAge(date) {
   const d = date instanceof Date ? date : new Date(date);
-  if (Number.isNaN(d.getTime())) return 'tempo desconhecido';
-  const diffMs = Date.now() - d.getTime();
-  const sec = Math.max(0, Math.floor(diffMs / 1000));
+  if (isNaN(d.getTime())) return 'desconhecido';
+  const diff = Date.now() - d.getTime();
+  const sec = Math.max(0, Math.floor(diff / 1000));
   const min = Math.floor(sec / 60);
   const hr = Math.floor(min / 60);
   const day = Math.floor(hr / 24);
-  const month = Math.floor(day / 30);
-  const year = Math.floor(day / 365);
-  if (year >= 1) return `h? ${year} ${year === 1 ? 'ano' : 'anos'}`;
-  if (month >= 1) return `h? ${month} ${month === 1 ? 'm?s' : 'meses'}`;
-  if (day >= 1) return `h? ${day} ${day === 1 ? 'dia' : 'dias'}`;
-  if (hr >= 1) return `h? ${hr} ${hr === 1 ? 'hora' : 'horas'}`;
-  if (min >= 1) return `h? ${min} ${min === 1 ? 'minuto' : 'minutos'}`;
+  const yr = Math.floor(day / 365);
+  if (yr >= 1) return `hÃ¡ ${yr} ano${yr > 1 ? 's' : ''}`;
+  const mo = Math.floor(day / 30);
+  if (mo >= 1) return `hÃ¡ ${mo} mÃªs${mo > 1 ? 'es' : ''}`;
+  if (day >= 1) return `hÃ¡ ${day} dia${day > 1 ? 's' : ''}`;
+  if (hr >= 1) return `hÃ¡ ${hr} hora${hr > 1 ? 's' : ''}`;
+  if (min >= 1) return `hÃ¡ ${min} minuto${min > 1 ? 's' : ''}`;
   return 'agora';
 }
 
-function discordTimestamp(date) {
-  const d = date instanceof Date ? date : new Date(date);
-  if (Number.isNaN(d.getTime())) return null;
-  return Math.floor(d.getTime() / 1000);
-}
-
-async function fetchJson(url, timeoutMs = 4500) {
+async function fetchJson(url, timeoutMs = 3500) {
   const controller = new AbortController();
   const t = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       signal: controller.signal,
-      headers: { 'Accept': 'application/json', 'User-Agent': 'DiscordVerifyBot/1.0' },
+      headers: { 'User-Agent': 'discord-verify/1.0', 'Accept': 'application/json' },
     });
-    const text = await res.text();
-    let data = null;
-    try { data = text ? JSON.parse(text) : null; } catch (_) { data = null; }
-    return { ok: res.ok, status: res.status, data, text };
-  } catch (err) {
-    return { ok: false, status: 0, data: null, error: err?.message || String(err) };
+    const data = await res.json().catch(() => null);
+    if (!res.ok) return null;
+    return data;
+  } catch (_) {
+    return null;
   } finally {
     clearTimeout(t);
   }
 }
 
-function normalizeIpInfo(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  // suporta formato ipwho.is e ipapi.co
-  const success = raw.success === true || (raw.error !== true && (raw.ip || raw.query));
-  const ip = raw.ip || raw.query || '';
-  if (!success && !ip) return null;
-
-  const city = raw.city || '';
-  const region = raw.region || raw.regionName || raw.region_code || '';
-  const country = raw.country || raw.country_name || '';
-  const countryCode = raw.country_code || raw.countryCode || '';
-  const flag = raw.flag?.emoji || '';
-
-  const conn = raw.connection || {};
-  const security = raw.security || {};
-
-  const isp = conn.isp || raw.org || raw.isp || raw.asn?.org || raw.organization || '';
-  const org = conn.org || raw.org || raw.organization || '';
-  const asn = conn.asn ? `AS${conn.asn}` : (raw.asn ? (String(raw.asn).startsWith('AS') ? raw.asn : `AS${raw.asn}`) : (raw.as || ''));
-  const timezone = raw.timezone?.id || raw.timezone || '';
-
-  const proxy = raw.proxy === true || security.proxy === true;
-  const vpn = security.vpn === true;
-  const tor = security.tor === true;
-  const hosting = security.hosting === true || raw.hosting === true;
-  const mobile = raw.mobile === true;
-  const datacenter = hosting || /hosting|datacenter|cloud|colo/i.test(String(isp + ' ' + org));
-
-  let type = 'Residencial';
-  if (tor) type = 'Tor/Relay';
-  else if (vpn) type = 'VPN';
-  else if (proxy) type = 'Proxy';
-  else if (datacenter) type = 'Datacenter/Hosting';
-  else if (mobile) type = 'M?vel';
-
-  let vpnProxy = 'N?o detectado';
-  if (vpn && proxy) vpnProxy = 'Sim (VPN/Proxy)';
-  else if (vpn) vpnProxy = 'Sim (VPN)';
-  else if (proxy) vpnProxy = 'Sim (Proxy)';
-  else if (tor) vpnProxy = 'Sim (Tor)';
-  else if (datacenter) vpnProxy = 'Poss?vel (Hosting/Datacenter)';
-  else vpnProxy = 'N?o detectado';
-
+function formatLocation(data) {
+  if (!data || typeof data !== 'object') return 'Desconhecido';
+  const city = data.city || data.city_name || data.town || data.village || '';
+  const region = data.region || data.regionName || data.region_name || data.state || data.state_prov || data.region_code || '';
+  const country = data.country || data.country_name || data.countryName || '';
+  let code = data.countryCode || data.country_code || data.countryCodeIso2 || data.country_iso2 || data.country_code_iso2 || '';
+  if (!code && typeof data.country === 'string' && data.country.length === 2) code = data.country;
+  const flag = countryCodeToEmoji(code);
   const parts = [city, region, country].filter(Boolean);
-  const location = parts.length ? parts.join(', ') + (flag ? ` ${flag}` : '') : (country || 'Indispon?vel');
-
-  return {
-    ok: true,
-    ip: String(ip || '').trim(),
-    city, region, country, countryCode,
-    location,
-    isp: isp || 'Indispon?vel',
-    org: org || '',
-    asn: asn || '',
-    timezone: timezone || '',
-    proxy, vpn, tor, hosting, mobile, datacenter,
-    type,
-    vpnProxy,
-    rawSource: raw,
-  };
+  if (!parts.length) return 'Desconhecido';
+  return flag ? `${flag} ${parts.join(', ')}` : parts.join(', ');
 }
 
-async function lookupIpInfo(ip) {
-  if (!ip || ip === 'Desconhecido') return null;
-  if (isPrivateIp(ip)) {
-    return {
-      ip,
-      location: 'Rede local/privada',
-      isp: 'N/A',
-      detectedType: 'Local/Privado',
-      vpnProxy: 'N?o (rede local)',
-    };
+function pickIsp(data) {
+  if (!data || typeof data !== 'object') return 'Desconhecido';
+  return (
+    data.isp ||
+    data.org ||
+    data.org_name ||
+    data.organization ||
+    data.organisation ||
+    data.asname ||
+    data.as_name ||
+    data.company?.name ||
+    data.connection?.isp ||
+    data.connection?.organization ||
+    data.connection?.org ||
+    'Desconhecido'
+  );
+}
+
+function isMobileConn(data) {
+  if (!data || typeof data !== 'object') return false;
+  const conn = data.connection || {};
+  return Boolean(
+    data.mobile === true ||
+    conn.mobile === true ||
+    /mobile|cellular|lte|4g|5g/i.test(String(data.connection_type || conn.type || conn.service || ''))
+  );
+}
+
+function detectType(data) {
+  if (!data || typeof data !== 'object') return 'Desconhecido';
+  const conn = data.connection || {};
+  const sec = data.security || {};
+  const company = data.company || {};
+  const typeStr = String(data.type || data.usage_type || conn.type || conn.service || company.type || '').toLowerCase();
+  const ispStr = String(pickIsp(data)).toLowerCase();
+
+  const isHosting = Boolean(
+    data.hosting === true ||
+    conn.hosting === true ||
+    data.datacenter === true ||
+    conn.datacenter === true ||
+    sec.is_datacenter === true ||
+    company.is_hosting === true ||
+    /hosting|datacenter|data center|server|cloud|vps|dedicated|ovh|hetzner|digitalocean|amazon|aws|google|microsoft|azure|oracle|linode|vultr|contabo/.test(typeStr + ' ' + ispStr)
+  );
+  if (isHosting) return 'Hosting / Datacenter';
+
+  const isMobile = Boolean(
+    data.mobile === true ||
+    conn.mobile === true ||
+    /mobile|cellular|lte|4g|5g/.test(typeStr)
+  );
+  if (isMobile) return 'MÃ³vel (4G/5G)';
+
+  const isResidential = Boolean(
+    /residential|isp|consumer|broadband|fiber|adsl|cable/.test(typeStr) ||
+    company.is_isp === true
+  );
+  if (isResidential) return 'Residencial';
+
+  if (typeStr) return typeStr;
+  return 'Residencial (provÃ¡vel)';
+}
+
+
+async function lookupGeo(ip) {
+  const result = {
+    ip,
+    location: 'Desconhecido',
+    isp: 'Desconhecido',
+    proxy: 'Desconhecido',
+    type: 'Desconhecido',
+    raw: null,
+  };
+
+  if (!ip || isLocalIp(ip)) {
+    result.location = 'IP local/privado';
+    result.isp = 'Rede local';
+    result.proxy = 'NÃ£o';
+    result.type = 'Local';
+    return result;
   }
 
-  const norm = (v) => {
-    if (v === null || v === undefined) return '';
-    if (typeof v === 'string') return v.trim();
-    if (typeof v === 'number' || typeof v === 'boolean') return String(v);
-    return '';
-  };
-  const isUnknown = (v) => {
-    const t = norm(v).toLowerCase();
-    return !t || t === 'desconhecido' || t === 'unknown' || t === 'n/a' || t === 'null' || t === 'undefined';
-  };
+  // 1) ipwho.is (rico: connection + security + flag)
+  const d1 = await fetchJson(`https://ipwho.is/${encodeURIComponent(ip)}`);
+  if (d1 && d1.success !== false) {
+    result.raw = d1;
+    result.location = formatLocation(d1);
+    result.isp = pickIsp(d1);
+    const conn = d1.connection || {};
+    const sec = d1.security || {};
+    const vpn = Boolean(sec.vpn || sec.proxy || sec.tor || sec.relay || conn.proxy || conn.vpn);
+    result.proxy = vpn ? 'Sim' : 'NÃ£o';
+    result.type = detectType(d1);
+    // se jÃ¡ ficou bom, retorna
+    if (result.location !== 'Desconhecido' || result.isp !== 'Desconhecido') return result;
+  }
 
-  try {
-    const ctrl1 = new AbortController();
-    const t1 = setTimeout(() => ctrl1.abort(), 7000);
-    const r1 = await fetch(`https://ipwho.is/${encodeURIComponent(ip)}?lang=pt-BR`, {
-      signal: ctrl1.signal,
-      headers: { 'accept': 'application/json', 'user-agent': 'discord-verify/1.0' },
-    });
-    clearTimeout(t1);
-    if (r1.ok) {
-      const d = await r1.json();
-      if (d && d.success !== false) {
-        const city = norm(d.city);
-        const region = norm(d.region) || norm(d.region_code);
-        const country = norm(d.country);
-        const countryCode = norm(d.country_code);
-        const flagEmoji = d.flag && norm(d.flag.emoji);
-        const flag = flagEmoji || (countryCode ? countryCodeToEmoji(countryCode) : '');
-        const parts = [city, region, country].filter((x) => !isUnknown(x));
-        let location = parts.join(', ');
-        if (location && flag) location = `${location} ${flag}`.trim();
-        if (!location && !isUnknown(countryCode)) location = countryCode;
+  // 2) ipapi.co
+  const d2 = await fetchJson(`https://ipapi.co/${encodeURIComponent(ip)}/json/`);
+  if (d2 && !d2.error) {
+    if (!result.raw) result.raw = d2;
+    if (result.location === 'Desconhecido') result.location = formatLocation(d2);
+    if (result.isp === 'Desconhecido') result.isp = pickIsp(d2);
+    if (result.type === 'Desconhecido') result.type = detectType(d2);
+    if (result.proxy === 'Desconhecido') result.proxy = 'NÃ£o';
+  }
 
-        const conn = d.connection || {};
-        const sec = d.security || {};
-        const isp = norm(conn.isp) || norm(conn.org) || norm(conn.domain) || '';
-        const org = norm(conn.org) || '';
-        const asn = norm(conn.asn);
-
-        const vpn = sec.vpn === true;
-        const proxy = sec.proxy === true;
-        const tor = sec.tor === true;
-        const relay = sec.relay === true;
-        const hosting = sec.hosting === true;
-        const mobile = d?.connection?.type === 'cellular' || /mobile|cell|lte|4g|5g/i.test(norm(conn.isp) + ' ' + norm(conn.org));
-
-        let type = 'Residencial';
-        if (tor) type = 'Tor';
-        else if (relay) type = 'Relay (Apple/Cloudflare)';
-        else if (vpn) type = 'VPN';
-        else if (proxy) type = 'Proxy';
-        else if (hosting) type = 'Datacenter/Hosting';
-        else if (mobile) type = 'M?vel';
-
-        const reasons = [];
-        if (vpn) reasons.push('VPN');
-        if (proxy) reasons.push('Proxy');
-        if (tor) reasons.push('Tor');
-        if (relay) reasons.push('Relay');
-        if (hosting) reasons.push('Hosting');
-        const vpnProxy = (vpn || proxy || tor || relay)
-          ? `Sim (${reasons.join(', ') || 'detectado'})`
-          : (hosting ? 'N?o (IP de hosting/datacenter)' : 'N?o');
-
-        return {
-          ip: norm(d.ip) || ip,
-          location: location || 'Desconhecida',
-          isp: isp || 'Desconhecido',
-          org: org || isp || '',
-          asn,
-          type,
-          vpn,
-          proxy,
-          tor,
-          relay,
-          hosting,
-          mobile,
-          detectedType: type,
-          vpnProxy,
-          raw: { provider: 'ipwho.is', countryCode },
-        };
-      }
+  // 3) ip-api.com (fallback)
+  if (result.location === 'Desconhecido' || result.isp === 'Desconhecido') {
+    const d3 = await fetchJson(`http://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,message,country,countryCode,regionName,city,isp,org,as,proxy,hosting,mobile,query`);
+    if (d3 && d3.status === 'success') {
+      if (!result.raw) result.raw = d3;
+      if (result.location === 'Desconhecido') result.location = formatLocation(d3);
+      if (result.isp === 'Desconhecido') result.isp = pickIsp(d3);
+      if (result.proxy === 'Desconhecido') result.proxy = d3.proxy ? 'Sim' : 'NÃ£o';
+      if (result.type === 'Desconhecido') result.type = detectType(d3);
     }
-  } catch (_) {}
+  }
 
-  try {
-    const ctrl2 = new AbortController();
-    const t2 = setTimeout(() => ctrl2.abort(), 7000);
-    const r2 = await fetch(`https://ipapi.co/${encodeURIComponent(ip)}/json/`, {
-      signal: ctrl2.signal,
-      headers: { 'accept': 'application/json', 'user-agent': 'discord-verify/1.0' },
-    });
-    clearTimeout(t2);
-    if (r2.ok) {
-      const d = await r2.json();
-      if (d && !d.error) {
-        const city = norm(d.city);
-        const region = norm(d.region) || norm(d.region_code);
-        const country = norm(d.country_name);
-        const countryCode = norm(d.country_code);
-        const flag = countryCode ? countryCodeToEmoji(countryCode) : '';
-        const parts = [city, region, country].filter((x) => !isUnknown(x));
-        let location = parts.join(', ');
-        if (location && flag) location = `${location} ${flag}`.trim();
-        if (!location && !isUnknown(countryCode)) location = countryCode;
-        const org = norm(d.org) || norm(d.organic_org) || '';
-        const isp = org || norm(d.asn) || '';
-        const asn = norm(d.asn).replace(/^AS/i, '');
-        const hosting = /hosting|datacenter|cloud|ovh|hetzner|digitalocean|amazon|google|microsoft|azure|oracle|linode|vultr|contabo/i.test(org);
-        const type = hosting ? 'Datacenter/Hosting' : 'Residencial';
-        return {
-          ip: norm(d.ip) || ip,
-          location: location || 'Desconhecida',
-          isp: isp || 'Desconhecido',
-          org,
-          asn,
-          type,
-          vpn: false,
-          proxy: false,
-          tor: false,
-          relay: false,
-          hosting,
-          mobile: false,
-          detectedType: type,
-          vpnProxy: hosting ? 'N?o (IP de hosting/datacenter)' : 'N?o identificado (API limitada)',
-          raw: { provider: 'ipapi.co', countryCode },
-        };
+  // 4) ipinfo.io (fallback)
+  if (result.location === 'Desconhecido' || result.isp === 'Desconhecido') {
+    const d4 = await fetchJson(`https://ipinfo.io/${encodeURIComponent(ip)}/json`);
+    if (d4 && !d4.error) {
+      if (!result.raw) result.raw = d4;
+      if (result.location === 'Desconhecido') {
+        const loc = [d4.city, d4.region, d4.country].filter(Boolean).join(', ');
+        result.location = loc ? (countryCodeToEmoji(d4.country) ? `${countryCodeToEmoji(d4.country)} ${loc}` : loc) : 'Desconhecido';
       }
+      if (result.isp === 'Desconhecido') result.isp = d4.org || d4.company?.name || 'Desconhecido';
     }
-  } catch (_) {}
+  }
 
-  // Fallback: IP p?blico conhecido, mas sem geo (falha de consulta)
-  return {
-    ip,
-    location: 'Desconhecida (falha na consulta de geo)',
-    isp: 'Desconhecido',
-    detectedType: 'Desconhecido',
-    vpnProxy: 'Desconhecido',
-  };
+  return result;
 }
 
-
-async function postWebhook(url, payload) {
-  if (!url) return { ok: false, skipped: true, reason: 'missing_url' };
-  const controller = new AbortController();
-  const t = setTimeout(() => controller.abort(), 10000);
+async function postWebhook(payload) {
+  if (!config.logWebhookUrl) return;
   try {
-    const res = await fetch(String(url), {
+    await fetch(config.logWebhookUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload || {}),
-      signal: controller.signal,
+      body: JSON.stringify(payload),
     });
-    const text = await res.text().catch(() => '');
-    if (!res.ok) {
-      throw new Error(`Webhook HTTP ${res.status}${text ? ` - ${text.slice(0, 300)}` : ''}`);
-    }
-    return { ok: true, status: res.status };
-  } finally {
-    clearTimeout(t);
+  } catch (err) {
+    console.error('[webhook] falha ao enviar:', err.message);
   }
 }
-async function sendLogWebhook({ user, member, guild, role, account, ipInfo, isReverify, sameIpAccounts }) {
-  if (!config.logWebhookUrl) return;
+
+async function sendLogWebhook(payload) {
+  const {
+    user,
+    member,
+    guildName,
+    guildId,
+    roleName,
+    accountCreatedAt,
+    ipInfo,
+    verifiedAt,
+    email,
+  } = payload;
 
   const avatar = user.avatar
     ? `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.png?size=256`
     : `https://cdn.discordapp.com/embed/avatars/${Number((BigInt(user.id) >> 22n) % 6n)}.png`;
 
-  const ip = (account && account.ip) ? account.ip : ((ipInfo && ipInfo.ip) || 'Desconhecido');
-  const safeIp = ip || 'Desconhecido';
-  const isPrivate = isPrivateIp(safeIp);
+  const ip = (ipInfo && ipInfo.ip) || 'Desconhecido';
+  const safeIp = ip;
+  const isPrivate = isLocalIp(ip);
   const geo = ipInfo || {};
-  const hasGeo = !!(geo && (geo.location || geo.isp || geo.detectedType || geo.vpnProxy || geo.org || geo.asn));
+  const hasGeo = Boolean(geo && (geo.raw || (geo.location && geo.location !== 'Desconhecido') || (geo.isp && geo.isp !== 'Desconhecido')));
 
-  const locationDisplay = hasGeo
-    ? (geo.location || 'N?o dispon?vel')
-    : (isPrivate ? 'Rede local/privada (sem geolocaliza??o)' : 'N?o dispon?vel (falha na consulta de IP)');
-  const ispDisplay = hasGeo
-    ? (geo.isp || 'N?o dispon?vel')
-    : (isPrivate ? 'Rede local/privada' : 'N?o dispon?vel');
-  const vpnRaw = (geo.vpnProxy || '').toString().trim();
-  const vpnFlag = !!(geo && (geo.vpn === true || geo.proxy === true || geo.tor === true || geo.relay === true));
-  const proxyDisplay = vpnRaw
-    ? vpnRaw
-    : (vpnFlag ? 'Sim' : (hasGeo ? 'N?o' : (isPrivate ? 'N?o (rede local)' : 'N?o dispon?vel')));
-  const typeDisplay = hasGeo
-    ? (geo.detectedType || (vpnFlag ? 'Datacenter/Proxy' : 'Residencial'))
-    : (isPrivate ? 'Rede local' : 'N?o dispon?vel');
-  const ipDisplay = (!safeIp || safeIp === 'Desconhecido')
-    ? 'Desconhecido'
-    : (isPrivate ? `${safeIp} (rede local/privada)` : safeIp);
+  let locationDisplay = geo.location || 'Desconhecido';
+  let ispDisplay = geo.isp || 'Desconhecido';
+  const vpnRaw = String(geo.proxy || '').toLowerCase();
+  const vpnFlag = (vpnRaw === 'sim' || vpnRaw === 'yes' || vpnRaw === 'true' || vpnRaw === 'detectado') ? 'âš ï¸ Sim (detectado)' : 'NÃ£o detectado';
+  let proxyDisplay = vpnFlag;
+  let typeDisplay = geo.type || 'Desconhecido';
 
-  const verifiedAt = new Date();
-  const verifiedDate = formatDateTimeBR(verifiedAt);
-
-  const displayName = user.global_name || user.username || 'Usu?rio';
-  const username = user.username || 'desconhecido';
-  const emailDisplay = (user.email && String(user.email).trim())
-    ? String(user.email).trim()
-    : 'N?o fornecido (escopo email ausente / n?o autorizado)';
-
-  const createdTs = snowflakeToDate(user.id);
-  const createdField = createdTs
-    ? `${formatDateBR(createdTs)} (${formatRelativeAge(createdTs)})`
-    : 'Desconhecido';
-
-  const statusLine = isReverify
-    ? 'Re-verificado (cargo j? estava aplicado)'
-    : (role ? `Adicionado com cargo <@&${role.id}>` : 'Verificado (cargo n?o configurado)');
-
-  const infoValue = [
-    `?? **Nome de usu?rio** - ${displayName} (@${username})`,
-    `?? **ID do usu?rio** - ${user.id}`,
-    `?? **Conta criada** - ${createdField}`,
-    `?? **Email** - ${emailDisplay}`,
-    `?? **Servidor** - ${guild ? guild.name : config.guildId}`,
-    `? **Status** - ${statusLine}`,
-  ].join('\n');
-
-  const connValue = [
-    `?? **Endere?o IP** - ${ipDisplay}`,
-    `?? **Localiza??o** - ${locationDisplay}`,
-    `?? **ISP** - ${ispDisplay}`,
-    `??? **VPN/Proxy** - ${proxyDisplay}`,
-    `?? **Tipo detectado** - ${typeDisplay}`,
-  ].join('\n');
-
-  const same = Array.isArray(sameIpAccounts) ? sameIpAccounts.filter((u) => u && u.id && u.id !== user.id) : [];
-  let sameValue = 'Nenhuma outra conta encontrada neste IP/rede.';
-  if (same.length > 0) {
-    const lines = same.slice(0, 8).map((u) => {
-      const when = u.verifiedAt ? formatRelativeAge(new Date(u.verifiedAt)) : 'data desconhecida';
-      const tag = u.username ? `@${u.username}` : '@usuário-desconhecido';
-      const name = u.global_name || u.username || 'Usuário desconhecido';
-      const id = u.id || 'desconhecido';
-      const sameIp = (u.ip && ip && u.ip === ip) ? 'mesma rede' : 'possível alt';
-      return `• ${tag} — ${name}\n  🆔 ${id} · ${when} · ${sameIp}`;
-    });
-    const extra = same.length > 8 ? `\n… e mais ${same.length - 8} conta(s).` : '';
-    sameValue = `⚠️ **${same.length} conta(s)** já verificada(s) com este IP/rede — possível alt:\n${lines.join('\n')}${extra}`;
+  if (isPrivate) {
+    locationDisplay = (locationDisplay && locationDisplay !== 'Desconhecido') ? locationDisplay : 'IP local/privado (sem geolocalizaÃ§Ã£o)';
+    ispDisplay = (ispDisplay && ispDisplay !== 'Desconhecido') ? ispDisplay : 'Rede local / privado';
+    proxyDisplay = 'NÃ£o (rede local)';
+    typeDisplay = (typeDisplay && typeDisplay !== 'Desconhecido') ? typeDisplay : 'Local';
+  } else if (!hasGeo) {
+    locationDisplay = 'IndisponÃ­vel (lookup falhou)';
+    ispDisplay = 'IndisponÃ­vel (lookup falhou)';
+    proxyDisplay = 'IndisponÃ­vel (lookup falhou)';
+    typeDisplay = 'IndisponÃ­vel (lookup falhou)';
   }
 
+  const ipDisplay = ip;
+
+  const createdTs = accountCreatedAt ? Math.floor(accountCreatedAt.getTime() / 1000) : null;
+  const createdField = createdTs
+    ? `${formatDateBR(accountCreatedAt)} (<t:${createdTs}:R>)`
+    : 'Desconhecido';
+
+  const verifiedDate = formatDateBR(verifiedAt || new Date());
+  const emailMasked = maskEmail(email || user.email);
+
   const embed = {
-    color: 0x57F287,
+    title: 'âœ… VerificaÃ§Ã£o ConcluÃ­da',
+    color: 0x57f287,
     author: {
-      name: isReverify ? 'Membro Re-verificado' : 'Novo Membro Verificado',
-      icon_url: guild && guild.icon ? `https://cdn.discordapp.com/icons/${guild.id}/${guild.icon}.png?size=128` : undefined,
+      name: `${user.global_name || user.username} (@${user.username})`,
+      icon_url: avatar,
     },
-    title: `${displayName}`,
-    description: `🛡️ **${username}** — @${username}\n🆔 ${user.id}`,
     thumbnail: { url: avatar },
     fields: [
-      { name: 'ℹ️ Informações', value: infoValue, inline: false },
-      { name: '🌐 Conexão', value: connValue, inline: false },
-      { name: '👥 Contas no mesmo IP', value: sameValue.slice(0, 1024), inline: false },
+      { name: 'ðŸ‘¤ UsuÃ¡rio', value: `@${user.username}`, inline: true },
+      { name: 'ðŸ†” ID do UsuÃ¡rio', value: `\`${user.id}\``, inline: true },
+      { name: 'ðŸ“§ E-mail', value: emailMasked, inline: false },
+      { name: 'ðŸ“… Conta criada', value: createdField, inline: false },
+      { name: 'ðŸ  Servidor', value: `${guildName} (${guildId})`, inline: false },
+      { name: 'ðŸŒ EndereÃ§o IP', value: `\`${ipDisplay}\``, inline: true },
+      { name: 'ðŸ“ LocalizaÃ§Ã£o', value: String(locationDisplay || 'Desconhecido'), inline: true },
+      { name: 'ðŸ¢ ISP', value: String(ispDisplay || 'Desconhecido'), inline: true },
+      { name: 'ðŸ›¡ï¸ VPN/Proxy', value: String(proxyDisplay || 'Desconhecido'), inline: true },
+      { name: 'ðŸ”Ž Tipo detectado', value: String(typeDisplay || 'Desconhecido'), inline: true },
+      { name: 'ðŸ“† Data de VerificaÃ§Ã£o', value: verifiedDate, inline: false },
     ],
-    footer: { text: `👮 Verificado em ${verifiedDate}` },
-    timestamp: verifiedAt.toISOString(),
+    footer: { text: 'Sistema de VerificaÃ§Ã£o OAuth2' },
+    timestamp: (verifiedAt || new Date()).toISOString(),
   };
 
-  await postWebhook(config.logWebhookUrl, { embeds: [embed] });
+  await postWebhook({
+    username: 'VerificaÃ§Ã£o',
+    avatar_url: avatar,
+    embeds: [embed],
+  });
 }
 
-app.get('/', (_req, res) => {
+
+app.get('/', (req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
-app.get('/verify', (req, res) => {
-  if (!ensureConfig(res)) return;
+app.get('/api/me', (req, res) => {
+  if (!req.session.oauth) return res.status(401).json({ ok: false, error: 'not_authenticated' });
+  return res.json({ ok: true, user: req.session.oauth.user, verified: Boolean(req.session.oauth.verified) });
+});
 
+app.get('/verify', (req, res) => {
   const state = makeState();
   const { verifier, challenge } = makePkce();
-  req.session.oauthState = state;
-  req.session.oauthVerifier = verifier;
-  req.session.oauthStartedAt = Date.now();
-
-  return res.redirect(getOAuthUrl(state, challenge));
+  req.session.oauth = { state, verifier, createdAt: Date.now() };
+  res.redirect(buildOAuthUrl(state, challenge));
 });
 
 app.get('/callback', async (req, res) => {
+  const { code, state, error, error_description } = req.query;
+  const oauth = req.session.oauth;
+
+  if (error) {
+    return res.redirect(`/erro.html?reason=${encodeURIComponent(error_description || error)}`);
+  }
+  if (!code || !state || !oauth || oauth.state !== state) {
+    return res.redirect('/erro.html?reason=Estado%20inv%C3%A1lido%20ou%20sess%C3%A3o%20expirada.%20Tente%20novamente.');
+  }
+
   try {
-    if (!ensureConfig(res)) return;
-
-    const { code, state, error, error_description } = req.query;
-
-    if (error) {
-      return res.redirect('/erro.html?msg=' + encodeURIComponent(error_description || String(error)));
-    }
-    if (!code || !state) {
-      return res.redirect('/erro.html?msg=' + encodeURIComponent('Callback inválido: parâmetros ausentes.'));
-    }
-    if (!req.session.oauthState || state !== req.session.oauthState) {
-      return res.redirect('/erro.html?msg=' + encodeURIComponent('Sessão inválida ou expirada. Tente novamente.'));
-    }
-    if (!req.session.oauthVerifier) {
-      return res.redirect('/erro.html?msg=' + encodeURIComponent('Sessão PKCE inválida. Tente novamente.'));
+    const token = await exchangeCodeForToken(code, oauth.verifier);
+    if (!token.access_token) {
+      return res.redirect(`/erro.html?reason=${encodeURIComponent(token.error_description || 'Falha ao obter token')}`);
     }
 
-    const startedAt = req.session.oauthStartedAt || 0;
-    const codeVerifier = String(req.session.oauthVerifier);
-    const expectedState = String(req.session.oauthState);
-    req.session.oauthState = null;
-    req.session.oauthVerifier = null;
-    req.session.oauthStartedAt = null;
-
-    if (state !== expectedState) {
-      return res.redirect('/erro.html?msg=' + encodeURIComponent('State OAuth inválido.'));
+    const user = await fetchDiscordUser(token.access_token);
+    if (!user || !user.id) {
+      return res.redirect('/erro.html?reason=Falha%20ao%20obter%20dados%20do%20usu%C3%A1rio.');
     }
-    if (Date.now() - startedAt > 1000 * 60 * 10) {
-      return res.redirect('/erro.html?msg=' + encodeURIComponent('A verificação expirou. Inicie novamente.'));
-    }
-
-    const tokenData = await exchangeCode(String(code), codeVerifier);
-    const accessToken = tokenData.access_token;
-    const user = await getDiscordUser(accessToken);
-    const alreadyVerified = !!getVerifiedUser(user.id);
 
     const ip = getClientIp(req);
-    const ipInfo = await lookupIpInfo(ip);
+    let geo = { ip, location: 'Desconhecido', isp: 'Desconhecido', proxy: 'Desconhecido', type: 'Desconhecido' };
+    try {
+      geo = await lookupGeo(ip);
+    } catch (e) {
+      console.error('[geo] erro:', e.message);
+    }
 
-    await addUserToGuild(user.id, accessToken);
-    const { guild, role, member } = await assignVerifiedRole(user.id);
+    const already = Boolean(isVerified(user.id));
+    let roleResult = null;
+    try {
+      roleResult = await applyVerifiedRole(user.id);
+    } catch (e) {
+      console.error('[role] erro ao aplicar cargo:', e);
+      // continua mesmo que nÃ£o consiga dar cargo, pra logar
+    }
 
-    const account = saveVerifiedUser({
-      ...user,
-      guildId: config.guildId,
-      ip: ip || (ipInfo && ipInfo.ip) || 'Desconhecido',
-      ipInfo: ipInfo || null,
+    upsertUser(user.id, {
+      id: user.id,
+      username: user.username,
+      globalName: user.global_name || null,
+      discriminator: user.discriminator || null,
+      email: user.email || null,
+      avatar: user.avatar || null,
+      verifiedAt: nowIso(),
+      ip,
+      geo,
+      userAgent: String(req.headers['user-agent'] || ''),
     });
-    const sameIpAccounts = findUsersByIp(ip, user.id);
 
-    await sendLogWebhook({ user, member, guild, role, account, ipInfo, isReverify: alreadyVerified, sameIpAccounts });
+    req.session.oauth = {
+      user: {
+        id: user.id,
+        username: user.username,
+        global_name: user.global_name || null,
+        avatar: user.avatar || null,
+      },
+      verified: true,
+    };
 
-    const displayName = encodeURIComponent(user.global_name || user.username);
-    const avatar = user.avatar
-      ? encodeURIComponent(`https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.png?size=128`)
-      : '';
-    return res.redirect(`/sucesso.html?name=${displayName}&avatar=${avatar}&already=${alreadyVerified ? '1' : '0'}`);
+    const accountCreatedAt = snowflakeToDate(user.id);
+    const guildName = roleResult?.guild?.name || (config.guildId ? `Servidor (${config.guildId})` : 'Servidor');
+    const guildId = roleResult?.guild?.id || config.guildId || '';
+    const roleName = roleResult?.role?.name || 'Verificado';
+    const member = roleResult?.member || null;
+
+    await sendLogWebhook({
+      user,
+      member,
+      guildName,
+      guildId,
+      roleName,
+      accountCreatedAt,
+      ipInfo: geo,
+      verifiedAt: new Date(),
+      email: user.email || null,
+    }).catch((e) => console.error('[webhook] erro:', e.message));
+
+    const qs = new URLSearchParams({
+      name: user.global_name || user.username || 'membro',
+      avatar: user.avatar
+        ? `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.png?size=128`
+        : `https://cdn.discordapp.com/embed/avatars/${Number((BigInt(user.id) >> 22n) % 6n)}.png`,
+      already: already ? '1' : '0',
+    });
+    return res.redirect(`/sucesso.html?${qs.toString()}`);
   } catch (err) {
-    console.error('[callback] Erro:', err);
-    return res.redirect('/erro.html?msg=' + encodeURIComponent(err.message || 'Erro interno na verificação.'));
+    console.error('[callback] erro geral:', err);
+    return res.redirect(`/erro.html?reason=${encodeURIComponent('Erro interno na verificaÃ§Ã£o. Tente novamente.')}`);
   }
 });
 
@@ -813,56 +714,61 @@ app.get('/api/health', (_req, res) => {
 
 app.get('/healthz', (_req, res) => res.status(200).send('ok'));
 
-async function sendVerifyMessage() {
-  const verifyUrl = `${config.baseUrl}/verify`;
-
-  const embed = new EmbedBuilder()
-    .setTitle('Verifica??o')
-    .setDescription(
-      [
-        'Para liberar o acesso ao servidor, clique no bot?o abaixo e conclua a verifica??o.',
-        '',
-        '**Como funciona:**',
-        '1. Clique em **Verificar-se**',
-        '2. Autorize com sua conta do Discord',
-        '3. Pronto, cargo liberado automaticamente',
-      ].join('\n'),
-    )
-    .setColor(0x5865f2)
-    .setFooter({ text: 'Sistema de verifica??o' });
-
-  const row = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setLabel('Verificar-se')
-      .setStyle(ButtonStyle.Link)
-      .setURL(verifyUrl),
-  );
-
+async function postVerifyPanel() {
   if (!config.verifyChannelId) {
-    console.log('[verify] VERIFY_CHANNEL_ID n?o definido; pulando envio autom?tico.');
+    console.log('[verify] VERIFY_CHANNEL_ID nÃ£o definido; pulando envio automÃ¡tico.');
     return;
   }
   if (!client.isReady()) {
-    console.log('[verify] Bot n?o est? pronto; pulando envio autom?tico.');
+    console.log('[verify] Bot nÃ£o estÃ¡ pronto; pulando envio automÃ¡tico.');
     return;
   }
   try {
     const channel = await client.channels.fetch(config.verifyChannelId);
     if (!channel || !channel.isTextBased()) {
-      console.error('[verify] Canal de verifica??o inv?lido ou sem permiss?o.');
+      console.log('[verify] Canal de verificaÃ§Ã£o invÃ¡lido ou nÃ£o Ã© texto.');
       return;
     }
-    const msgs = await channel.messages.fetch({ limit: 20 }).catch(() => null);
-    const already = msgs ? [...msgs.values()].find((m) => m.author?.id === client.user.id && m.components?.length) : null;
-    if (already) {
-      await already.edit({ embeds: [embed], components: [row] });
-      console.log('[verify] Painel de verifica??o atualizado (bot).');
-      return;
-    }
+
+    // remove painÃ©is antigos do prÃ³prio bot para evitar duplicata/bugada
+    try {
+      const msgs = await channel.messages.fetch({ limit: 20 });
+      const mine = msgs.filter((m) => m.author?.id === client.user.id);
+      for (const msg of mine.values()) {
+        await msg.delete().catch(() => null);
+      }
+    } catch (_) {}
+
+    const verifyUrl = config.baseUrl;
+    const embed = new EmbedBuilder()
+      .setColor(0x5865f2)
+      .setTitle('ðŸ” VerificaÃ§Ã£o NecessÃ¡ria')
+      .setDescription(
+        [
+          'Para liberar o acesso ao servidor, clique no botÃ£o abaixo e faÃ§a a verificaÃ§Ã£o.',
+          '',
+          '**Como funciona:**',
+          '1. Clique em **Verificar**',
+          '2. Autorize com sua conta do Discord',
+          '3. Pronto! Seu cargo serÃ¡ aplicado automaticamente',
+          '',
+          `ðŸ”— Link direto: ${verifyUrl}`,
+        ].join('\n')
+      )
+      .setFooter({ text: 'Sistema de VerificaÃ§Ã£o â€¢ Seguro via OAuth2' })
+      .setTimestamp(new Date());
+
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setLabel('âœ… Verificar')
+        .setStyle(ButtonStyle.Link)
+        .setURL(verifyUrl)
+    );
+
     await channel.send({ embeds: [embed], components: [row] });
-    console.log('[verify] Painel de verifica??o enviado (bot).');
+    console.log(`[verify] Painel enviado em #${channel.name} (${channel.id})`);
   } catch (err) {
-    console.error('[verify] Falha ao enviar painel:', err?.message || err);
+    console.error('[verify] Falha ao enviar painel:', err.message);
   }
 }
 
@@ -870,56 +776,33 @@ async function main() {
   setupProcessGuards();
   const sendOnly = process.argv.includes('--send-verify-message');
 
-  
-async function postVerifyPanel() {
-  if (!config.verifyChannelId) return;
-  try {
-    const channel = await client.channels.fetch(config.verifyChannelId);
-    if (!channel || !channel.isTextBased()) return;
-    const verifyUrl = `${config.baseUrl}/verify`;
-    const embed = new EmbedBuilder()
-      .setColor(0x5865F2)
-      .setTitle('? Verifica??o do Servidor')
-      .setDescription(
-        [
-          'Clique no bot?o abaixo para se verificar e liberar o acesso ao servidor.',
-          '',
-          '**Como funciona:**',
-          '1. Clique em **Verificar-se**',
-          '2. Autorize com sua conta do Discord',
-          '3. O cargo ser? aplicado automaticamente',
-          '',
-          'Nenhuma informa??o sens?vel ? compartilhada publicamente.',
-        ].join('\n')
-      )
-      .setFooter({ text: 'Sistema de verifica??o ? seguro' })
-      .setTimestamp();
+  await client.login(config.token);
 
-    const row = new ActionRowBuilder().addComponents(
-      new ButtonBuilder()
-        .setStyle(ButtonStyle.Link)
-        .setLabel('Verificar-se')
-        .setURL(verifyUrl)
-    );
-
-    const payload = { embeds: [embed], components: [row] };
-    const msgs = await channel.messages.fetch({ limit: 20 }).catch(() => null);
-    const mine = msgs ? msgs.find((m) => m.author && m.author.id === client.user.id && m.components?.length) : null;
-    if (mine) {
-      await mine.edit(payload);
-      console.log('[verify] Painel de verifica??o atualizado (bot).');
-    } else {
-      await channel.send(payload);
-      console.log('[verify] Painel de verifica??o enviado (bot).');
-    }
-  } catch (err) {
-    console.error('[verify] Falha ao postar painel:', err.message);
+  if (sendOnly) {
+    await new Promise((resolve) => {
+      if (client.isReady()) return resolve();
+      client.once('ready', resolve);
+    });
+    await postVerifyPanel();
+    console.log('[verify] Envio Ãºnico concluÃ­do. Encerrando.');
+    process.exit(0);
   }
+
+  client.once('ready', async () => {
+    console.log(`[bot] Logado como ${client.user.tag}`);
+    try { client.user.setActivity('VerificaÃ§Ã£o de membros', { type: 3 }); } catch (_) {}
+    await postVerifyPanel();
+  });
+
+  app.listen(config.port, () => {
+    console.log(`[http] Servidor ouvindo na porta ${config.port}`);
+    console.log(`[http] BASE_URL=${config.baseUrl}`);
+    console.log(`[http] REDIRECT_URI=${config.redirectUri}`);
+  });
 }
 
-client.once('ready', async () => {
-  console.log(`[bot] Logado como ${client.user.tag}`);
-  client.user.setActivity('Verifica??o de membros', { type: 3 });
-  await postVerifyPanel();
+main().catch((err) => {
+  console.error('Falha ao iniciar:', err);
+  process.exit(1);
 });
 
