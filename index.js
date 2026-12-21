@@ -817,82 +817,52 @@ async function sendVerifyMessage() {
   const verifyUrl = `${config.baseUrl}/verify`;
 
   const embed = new EmbedBuilder()
-    .setTitle('✅ Verificação do Servidor')
+    .setTitle('Verifica??o')
     .setDescription(
       [
-        'Para liberar o acesso ao servidor, clique no botão abaixo e conclua a verificação.',
+        'Para liberar o acesso ao servidor, clique no bot?o abaixo e conclua a verifica??o.',
         '',
-        '**Passos:**',
-        '✅ Clique em Verificar',
-        '✅ Autorize sua conta no Discord',
-        '✅ O cargo Verificado será aplicado automaticamente',
-        '',
-        'Sistema de verificação Silent Comunnity',
-      ].join('\n')
+        '**Como funciona:**',
+        '1. Clique em **Verificar-se**',
+        '2. Autorize com sua conta do Discord',
+        '3. Pronto, cargo liberado automaticamente',
+      ].join('\n'),
     )
-    .setColor(0x57f287)
-    .setTimestamp(new Date());
+    .setColor(0x5865f2)
+    .setFooter({ text: 'Sistema de verifica??o' });
 
   const row = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
-      .setLabel('✅ Verificar')
+      .setLabel('Verificar-se')
       .setStyle(ButtonStyle.Link)
-      .setURL(verifyUrl)
+      .setURL(verifyUrl),
   );
 
-  if (config.verifyWebhookUrl) {
-    const res = await fetch(config.verifyWebhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        username: 'Verificação',
-        embeds: [embed.toJSON()],
-        components: [row.toJSON()],
-      }),
-    });
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw new Error(`Falha ao enviar webhook de verificação: ${res.status} ${text}`);
-    }
-    console.log('[verify] Mensagem de verificação enviada via webhook.');
+  if (!config.verifyChannelId) {
+    console.log('[verify] VERIFY_CHANNEL_ID n?o definido; pulando envio autom?tico.');
     return;
   }
-
-  if (!config.verifyChannelId) {
-    throw new Error('Defina VERIFY_WEBHOOK_URL ou VERIFY_CHANNEL_ID no .env para publicar a mensagem.');
+  if (!client.isReady()) {
+    console.log('[verify] Bot n?o est? pronto; pulando envio autom?tico.');
+    return;
   }
-
-  const channel = await client.channels.fetch(config.verifyChannelId);
-  if (!channel || !channel.isTextBased()) {
-    throw new Error('Canal de verificação inválido ou sem permissão.');
-  }
-  await channel.send({ embeds: [embed], components: [row] });
-  console.log(`[verify] Mensagem de verificação enviada no canal #${channel.name || config.verifyChannelId}.`);
-}
-
-function setupProcessGuards() {
-  process.on('unhandledRejection', (reason) => {
-    console.error('[process] unhandledRejection:', reason);
-  });
-  process.on('uncaughtException', (err) => {
-    console.error('[process] uncaughtException:', err);
-  });
-}
-
-async function startDiscordWithRetry() {
-  const maxDelay = 60000;
-  let delay = 5000;
-  for (;;) {
-    try {
-      if (!client.isReady()) {
-        await client.login(config.token);
-      }
+  try {
+    const channel = await client.channels.fetch(config.verifyChannelId);
+    if (!channel || !channel.isTextBased()) {
+      console.error('[verify] Canal de verifica??o inv?lido ou sem permiss?o.');
       return;
-    } catch (err) {
-      console.error(`[bot] Falha no login/conexão. Retry em ${Math.round(delay / 1000)}s:`, err?.message || err);
-      await new Promise((r) => setTimeout(r, delay));
-      delay = Math.min(maxDelay, Math.floor(delay * 1.7));
     }
+    const msgs = await channel.messages.fetch({ limit: 20 }).catch(() => null);
+    const already = msgs ? [...msgs.values()].find((m) => m.author?.id === client.user.id && m.components?.length) : null;
+    if (already) {
+      await already.edit({ embeds: [embed], components: [row] });
+      console.log('[verify] Painel de verifica??o atualizado (bot).');
+      return;
+    }
+    await channel.send({ embeds: [embed], components: [row] });
+    console.log('[verify] Painel de verifica??o enviado (bot).');
+  } catch (err) {
+    console.error('[verify] Falha ao enviar painel:', err?.message || err);
   }
 }
 
@@ -900,33 +870,56 @@ async function main() {
   setupProcessGuards();
   const sendOnly = process.argv.includes('--send-verify-message');
 
-  client.once('ready', () => {
-    console.log(`[bot] Logado como ${client.user.tag}`);
-  });
-  client.on('shardDisconnect', (event) => console.warn('[bot] shardDisconnect', event?.code));
-  client.on('shardReconnecting', () => console.warn('[bot] shardReconnecting...'));
-  client.on('error', (err) => console.error('[bot] client error:', err));
+  
+async function postVerifyPanel() {
+  if (!config.verifyChannelId) return;
+  try {
+    const channel = await client.channels.fetch(config.verifyChannelId);
+    if (!channel || !channel.isTextBased()) return;
+    const verifyUrl = `${config.baseUrl}/verify`;
+    const embed = new EmbedBuilder()
+      .setColor(0x5865F2)
+      .setTitle('? Verifica??o do Servidor')
+      .setDescription(
+        [
+          'Clique no bot?o abaixo para se verificar e liberar o acesso ao servidor.',
+          '',
+          '**Como funciona:**',
+          '1. Clique em **Verificar-se**',
+          '2. Autorize com sua conta do Discord',
+          '3. O cargo ser? aplicado automaticamente',
+          '',
+          'Nenhuma informa??o sens?vel ? compartilhada publicamente.',
+        ].join('\n')
+      )
+      .setFooter({ text: 'Sistema de verifica??o ? seguro' })
+      .setTimestamp();
 
-  await startDiscordWithRetry();
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setStyle(ButtonStyle.Link)
+        .setLabel('Verificar-se')
+        .setURL(verifyUrl)
+    );
 
-  if (sendOnly) {
-    await sendVerifyMessage();
-    console.log('[bot] Encerrando após envio da mensagem.');
-    process.exit(0);
+    const payload = { embeds: [embed], components: [row] };
+    const msgs = await channel.messages.fetch({ limit: 20 }).catch(() => null);
+    const mine = msgs ? msgs.find((m) => m.author && m.author.id === client.user.id && m.components?.length) : null;
+    if (mine) {
+      await mine.edit(payload);
+      console.log('[verify] Painel de verifica??o atualizado (bot).');
+    } else {
+      await channel.send(payload);
+      console.log('[verify] Painel de verifica??o enviado (bot).');
+    }
+  } catch (err) {
+    console.error('[verify] Falha ao postar painel:', err.message);
   }
-
-  app.listen(config.port, '0.0.0.0', () => {
-    console.log(`[web] Servidor online em ${config.baseUrl}`);
-    console.log(`[web] Rota de verificação: ${config.baseUrl}/verify`);
-    console.log(`[web] Redirect URI (OAuth2): ${config.redirectUri}`);
-    console.log(`[web] Webhook verificação: ${config.verifyWebhookUrl ? 'configurado' : 'não configurado'}`);
-    console.log(`[web] Webhook logs: ${config.logWebhookUrl ? 'configurado' : 'não configurado'}`);
-    console.log(`[web] Health: ${config.baseUrl}/healthz`);
-  });
 }
 
-main().catch((err) => {
-  console.error('Falha ao iniciar:', err);
-  process.exit(1);
+client.once('ready', async () => {
+  console.log(`[bot] Logado como ${client.user.tag}`);
+  client.user.setActivity('Verifica??o de membros', { type: 3 });
+  await postVerifyPanel();
 });
 
